@@ -31,6 +31,7 @@ import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import pg from 'pg';
 
+import { collectWeekBundle } from './collect-week.mjs';
 import { fetchScoreboard, fetchSummary } from './espn.mjs';
 import { fetchTeamWeek as fetchNflverseTeamWeek } from './nflverse.mjs';
 import { gradeWeek } from '../grade/grade.mjs';
@@ -102,35 +103,10 @@ export async function archivePayload(provider, resourceType, objectId, payload) 
   }
 }
 
-/**
- * Fetch half of the import: pull every provider payload for one week and
- * return them as a self-contained bundle —
- *   { version, provider, season, week,
- *     scoreboard: <espn envelope>,
- *     summaries: { <eventId>: <espn envelope>, ... },
- *     nflverse: { ok: true, provenance, rows } | { ok: false, error } }
- *
- * A scoreboard or summary fetch failure throws (the caller must not load a
- * partial week); an nflverse failure is captured in the bundle instead,
- * because the load treats the fallback as additive — its absence becomes a
- * quarantine row, never a failed import.
- */
-export async function collectWeekBundle({ season, week, provider = PROVIDER }) {
-  const sb = await fetchScoreboard(week);
-  const summaries = {};
-  for (const ev of sb.data.events || []) {
-    const eventId = String(ev.id);
-    summaries[eventId] = await fetchSummary(eventId);
-  }
-  let nflverse;
-  try {
-    const nv = await fetchNflverseTeamWeek(season, week);
-    nflverse = { ok: true, provenance: nv.provenance, rows: nv.rows };
-  } catch (err) {
-    nflverse = { ok: false, error: err.message };
-  }
-  return { version: 1, provider, season, week, scoreboard: sb, summaries, nflverse };
-}
+// Re-exported for compatibility: the fetch half lives in collect-week.mjs,
+// which stays free of the database driver so the home fetcher needs no
+// installed dependencies at all.
+export { collectWeekBundle };
 
 function bundleSummary(bundle, eventId) {
   const sum = bundle.summaries?.[eventId];
