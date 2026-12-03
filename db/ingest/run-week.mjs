@@ -3,6 +3,15 @@
 // then the nflverse special-teams fallback fill, then the current-week
 // pointer. Used by the worker's `ingest_week` handler and by tests.
 //
+// Fetch/load split (2026-12-02): ESPN 403s Fly's egress IPs, so the fetch
+// half moved home. collectWeekBundle() performs every provider fetch and
+// returns a self-contained bundle; loadWeekBundle() performs every database
+// write from a bundle. runWeek() is the two composed (collect locally, then
+// load) and behaves exactly as the pre-split import did. The home fetcher
+// (db/fetch-week.mjs) collects a bundle and posts it to the app's ingest
+// endpoint, which loads it through this same loadWeekBundle — one load
+// implementation, exercised identically from the CLI and the endpoint.
+//
 // Transaction discipline:
 //   - one sync_runs row per run (outside transactions);
 //   - each game's scoreboard+summary import in its own transaction so a bad
@@ -94,11 +103,72 @@ export async function archivePayload(provider, resourceType, objectId, payload) 
 }
 
 /**
+ * Fetch half of the import: pull every provider payload for one week and
+ * return them as a self-contained bundle —
+ *   { version, provider, season, week,
+ *     scoreboard: <espn envelope>,
+ *     summaries: { <eventId>: <espn envelope>, ... },
+ *     nflverse: { ok: true, provenance, rows } | { ok: false, error } }
+ *
+ * A scoreboard or summary fetch failure throws (the caller must not load a
+ * partial week); an nflverse failure is captured in the bundle instead,
+ * because the load treats the fallback as additive — its absence becomes a
+ * quarantine row, never a failed import.
+ */
+export async function collectWeekBundle({ season, week, provider = PROVIDER }) {
+  const sb = await fetchScoreboard(week);
+  const summaries = {};
+  for (const ev of sb.data.events || []) {
+    const eventId = String(ev.id);
+    summaries[eventId] = await fetchSummary(eventId);
+  }
+  let nflverse;
+  try {
+    const nv = await fetchNflverseTeamWeek(season, week);
+    nflverse = { ok: true, provenance: nv.provenance, rows: nv.rows };
+  } catch (err) {
+    nflverse = { ok: false, error: err.message };
+  }
+  return { version: 1, provider, season, week, scoreboard: sb, summaries, nflverse };
+}
+
+function bundleSummary(bundle, eventId) {
+  const sum = bundle.summaries?.[eventId];
+  if (!sum) {
+    throw new Error(`ingest bundle is missing the summary for event ${eventId}`);
+  }
+  return sum;
+}
+
+/**
  * Import one regular-season week. Options:
  *   { season, week, provider='espn' }
  * Returns { digest, recordsProcessed, quarantined, gamesImported }.
  */
 export async function runWeek({ season, week, provider = PROVIDER }) {
+  return loadWeekBundle({ season, week, provider, bundle: null });
+}
+
+/**
+ * Load half of the import: every database write for one week.
+ * With `bundle: null` the payloads are fetched inline (the pre-split
+ * behavior, used by the CLI and the worker); with a bundle from
+ * collectWeekBundle() no provider fetch happens here at all — this is the
+ * path the ingest endpoint runs. Either way the writes, the transaction
+ * boundaries, the quarantine rules and the post-import grading are the
+ * same code.
+ */
+export async function loadWeekBundle({ season, week, provider = PROVIDER, bundle }) {
+  if (bundle) {
+    if (Number(bundle.season) !== Number(season) || Number(bundle.week) !== Number(week)) {
+      throw new Error(
+        `ingest bundle is for season ${bundle.season} week ${bundle.week}, not season ${season} week ${week}`
+      );
+    }
+    if (!bundle.scoreboard?.data) {
+      throw new Error('ingest bundle has no scoreboard payload');
+    }
+  }
   const pool = new pg.Pool({ connectionString: databaseUrl() });
   const client = await pool.connect();
   let syncRunId = null;
@@ -111,7 +181,7 @@ export async function runWeek({ season, week, provider = PROVIDER }) {
     const { weekId } = await ensureSeasonWeek(client, season, week);
 
     // --- Scoreboard: the week's games -----------------------------------
-    const sb = await fetchScoreboard(week);
+    const sb = bundle ? bundle.scoreboard : await fetchScoreboard(week);
     const sbRawRef = await archivePayload(provider, 'scoreboard', `week-${week}`, sb);
     const sbStore = await storePayload(client, {
       provider,
@@ -166,7 +236,7 @@ export async function runWeek({ season, week, provider = PROVIDER }) {
 
         // Per-game summary (box score, leaders, injuries).
         const eventId = g.provider_game_id.split(':')[1];
-        const sum = await fetchSummary(eventId);
+        const sum = bundle ? bundleSummary(bundle, eventId) : await fetchSummary(eventId);
         const sumRawRef = await archivePayload(provider, 'summary', eventId, sum);
         const sumStore = await storePayload(tx, {
           provider,
@@ -209,7 +279,15 @@ export async function runWeek({ season, week, provider = PROVIDER }) {
 
     // --- nflverse fallback: team-level special-teams aggregates -----------
     try {
-      const nv = await fetchNflverseTeamWeek(season, week);
+      let nv;
+      if (bundle) {
+        if (!bundle.nflverse || bundle.nflverse.ok !== true) {
+          throw new Error(bundle.nflverse?.error || 'nflverse payload missing from bundle');
+        }
+        nv = bundle.nflverse;
+      } else {
+        nv = await fetchNflverseTeamWeek(season, week);
+      }
       const byTeamGame = new Map();
       for (const g of events) {
         byTeamGame.set(g.home.abbr, gameIdByRef.get(g.provider_game_id));
@@ -309,7 +387,7 @@ export async function runWeek({ season, week, provider = PROVIDER }) {
       grading = await gradeWeek({ season, week });
     } catch (err) {
       console.warn(
-        `runWeek: post-import grading failed for season ${season} week ${week}: ${err.message}`
+        `loadWeekBundle: post-import grading failed for season ${season} week ${week}: ${err.message}`
       );
     }
 
