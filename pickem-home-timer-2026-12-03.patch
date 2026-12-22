@@ -1,0 +1,108 @@
+diff --git a/.github/workflows/weekly-import.yml b/.github/workflows/weekly-import.yml
+deleted file mode 100644
+index 5f866f6..0000000
+--- a/.github/workflows/weekly-import.yml
++++ /dev/null
+@@ -1,21 +0,0 @@
+-name: Weekly NFL import
+-
+-on:
+-  schedule:
+-    # Tuesdays 13:07 UTC ≈ 6:07 AM PDT — before the Tuesday picks breakdown.
+-    # Off the hour on purpose: GitHub's scheduler is most congested (and most
+-    # likely to delay or drop a run) at minute 0; the 2026-10-13 13:00 run never fired.
+-    - cron: '7 13 * * 2'
+-  workflow_dispatch:
+-
+-jobs:
+-  import:
+-    runs-on: ubuntu-latest
+-    steps:
+-      - name: Set up flyctl
+-        uses: superfly/flyctl-actions/setup-flyctl@master
+-
+-      - name: Run weekly import on the production machine
+-        run: flyctl ssh console -a nflstats-picks -C "node db/ingest-weekly.mjs"
+-        env:
+-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+diff --git a/ops/systemd/README.md b/ops/systemd/README.md
+new file mode 100644
+index 0000000..1a74374
+--- /dev/null
++++ b/ops/systemd/README.md
+@@ -0,0 +1,43 @@
++# Home timer for the weekly pick'em import
++
++The Tuesday import no longer runs on GitHub Actions (the runners' datacenter
++IPs get ESPN 403s, same as Fly's egress IPs) and no longer runs on Fly.
++`db/fetch-weekly.mjs` fetches at home and posts each week's bundle to the
++app's ingest endpoint. These units make that run automatic on pltdevone, so
++nobody has to remember it — the original reason the import was automated
++in the first place.
++
++## Install (once, on pltdevone)
++
++```sh
++mkdir -p ~/.config/systemd/user ~/.config/pickem
++cp ops/systemd/pickem-fetch-weekly.{service,timer} ~/.config/systemd/user/
++# the same secret the app has as a Fly secret, one line, nothing else:
++printf 'INGEST_SECRET=<value>\n' > ~/.config/pickem/ingest.env
++chmod 600 ~/.config/pickem/ingest.env
++systemctl --user daemon-reload
++systemctl --user enable --now pickem-fetch-weekly.timer
++```
++
++## Check it
++
++```sh
++systemctl --user list-timers pickem-fetch-weekly.timer   # next run: Tuesday 06:07
++systemctl --user status pickem-fetch-weekly.service      # last run's result
++journalctl --user -u pickem-fetch-weekly.service -n 30   # the fetcher's own output
++```
++
++## Failure mode
++
++If the machine is off at 06:07, `Persistent=true` runs the import at the
++next boot. If a run fails, the week's import simply doesn't happen — a
++visible absence, not a silent corruption — and re-running
++`node db/fetch-weekly.mjs` by hand closes the gap, because the load is
++idempotent.
++
++## The GitHub workflow is gone
++
++`.github/workflows/weekly-import.yml` was deleted with this change. It can
++no longer do the job (its SSH-into-Fly step fetches from a datacenter IP),
++and its manual dispatch button ran the same dead path — keeping it would
++only be a trap for a tired Tuesday morning.
+diff --git a/ops/systemd/pickem-fetch-weekly.service b/ops/systemd/pickem-fetch-weekly.service
+new file mode 100644
+index 0000000..b165ed5
+--- /dev/null
++++ b/ops/systemd/pickem-fetch-weekly.service
+@@ -0,0 +1,10 @@
++[Unit]
++Description=Weekly NFL pick'em import — fetch at home, post to the app
++After=network-online.target
++Wants=network-online.target
++
++[Service]
++Type=oneshot
++WorkingDirectory=%h/nflstats-picks
++EnvironmentFile=%h/.config/pickem/ingest.env
++ExecStart=/usr/bin/env node db/fetch-weekly.mjs
+diff --git a/ops/systemd/pickem-fetch-weekly.timer b/ops/systemd/pickem-fetch-weekly.timer
+new file mode 100644
+index 0000000..c63eeed
+--- /dev/null
++++ b/ops/systemd/pickem-fetch-weekly.timer
+@@ -0,0 +1,10 @@
++[Unit]
++Description=Tuesdays: weekly NFL pick'em import
++
++[Timer]
++OnCalendar=Tue *-*-* 06:07:00
++Persistent=true
++Unit=pickem-fetch-weekly.service
++
++[Install]
++WantedBy=timers.target

@@ -1,0 +1,136 @@
+diff --git a/apps/web/src/app/api/v1/ingest/route.ts b/apps/web/src/app/api/v1/ingest/route.ts
+index 0258195..3a80275 100644
+--- a/apps/web/src/app/api/v1/ingest/route.ts
++++ b/apps/web/src/app/api/v1/ingest/route.ts
+@@ -11,7 +11,7 @@
+  * Auth: the `x-ingest-secret` header must match the INGEST_SECRET env var
+  * (a Fly secret in production). Fail-closed: no secret configured, no door.
+  *
+- * Body: one bundle JSON (see collectWeekBundle in db/ingest/run-week.mjs),
++ * Body: one bundle JSON (see collectWeekBundle in db/ingest/collect-week.mjs),
+  * optionally gzip-compressed (content-encoding: gzip).
+  * Responses are `{ ok: true, ...result }` or `{ ok: false, error }`.
+  */
+diff --git a/db/fetch-week.mjs b/db/fetch-week.mjs
+index c7aa63e..a935946 100644
+--- a/db/fetch-week.mjs
++++ b/db/fetch-week.mjs
+@@ -11,7 +11,7 @@
+ // answer AND the database is reachable. The load is idempotent, so running
+ // this twice for a week is safe.
+ 
+-import { collectWeekBundle } from './ingest/run-week.mjs';
++import { collectWeekBundle } from './ingest/collect-week.mjs';
+ import { ingestBaseUrl, ingestSecret, postBundle } from './ingest/post-bundle.mjs';
+ 
+ function arg(name) {
+diff --git a/db/fetch-weekly.mjs b/db/fetch-weekly.mjs
+index 2139e7e..14fedeb 100644
+--- a/db/fetch-weekly.mjs
++++ b/db/fetch-weekly.mjs
+@@ -16,7 +16,7 @@
+ // Idempotent end to end: re-running is safe. A missing next week
+ // (offseason) logs a warning and continues, mirroring ingest-weekly.
+ 
+-import { collectWeekBundle } from './ingest/run-week.mjs';
++import { collectWeekBundle } from './ingest/collect-week.mjs';
+ import {
+   fetchCurrentWeek,
+   ingestBaseUrl,
+diff --git a/db/ingest/collect-week.mjs b/db/ingest/collect-week.mjs
+new file mode 100644
+index 0000000..ef32e30
+--- /dev/null
++++ b/db/ingest/collect-week.mjs
+@@ -0,0 +1,39 @@
++// db/ingest/collect-week.mjs
++// Fetch half of the weekly import: pull every provider payload for one
++// week and return them as a self-contained bundle —
++//   { version, provider, season, week,
++//     scoreboard: <espn envelope>,
++//     summaries: { <eventId>: <espn envelope>, ... },
++//     nflverse: { ok: true, provenance, rows } | { ok: false, error } }
++//
++// Deliberately dependency-free (node built-ins only, via espn.mjs and
++// nflverse.mjs): the home fetcher runs this on a machine with no repo
++// node_modules installed. The load half (run-week.mjs) is the one that
++// needs the database driver.
++//
++// A scoreboard or summary fetch failure throws (the caller must not load
++// a partial week); an nflverse failure is captured in the bundle instead,
++// because the load treats the fallback as additive — its absence becomes
++// a quarantine row, never a failed import.
++
++import { fetchScoreboard, fetchSummary } from './espn.mjs';
++import { fetchTeamWeek as fetchNflverseTeamWeek } from './nflverse.mjs';
++
++const PROVIDER = 'espn';
++
++export async function collectWeekBundle({ season, week, provider = PROVIDER }) {
++  const sb = await fetchScoreboard(week);
++  const summaries = {};
++  for (const ev of sb.data.events || []) {
++    const eventId = String(ev.id);
++    summaries[eventId] = await fetchSummary(eventId);
++  }
++  let nflverse;
++  try {
++    const nv = await fetchNflverseTeamWeek(season, week);
++    nflverse = { ok: true, provenance: nv.provenance, rows: nv.rows };
++  } catch (err) {
++    nflverse = { ok: false, error: err.message };
++  }
++  return { version: 1, provider, season, week, scoreboard: sb, summaries, nflverse };
++}
+diff --git a/db/ingest/run-week.mjs b/db/ingest/run-week.mjs
+index eddb58b..b163587 100644
+--- a/db/ingest/run-week.mjs
++++ b/db/ingest/run-week.mjs
+@@ -31,6 +31,7 @@ import { pipeline } from 'node:stream/promises';
+ import { Readable } from 'node:stream';
+ import pg from 'pg';
+ 
++import { collectWeekBundle } from './collect-week.mjs';
+ import { fetchScoreboard, fetchSummary } from './espn.mjs';
+ import { fetchTeamWeek as fetchNflverseTeamWeek } from './nflverse.mjs';
+ import { gradeWeek } from '../grade/grade.mjs';
+@@ -102,35 +103,10 @@ export async function archivePayload(provider, resourceType, objectId, payload)
+   }
+ }
+ 
+-/**
+- * Fetch half of the import: pull every provider payload for one week and
+- * return them as a self-contained bundle —
+- *   { version, provider, season, week,
+- *     scoreboard: <espn envelope>,
+- *     summaries: { <eventId>: <espn envelope>, ... },
+- *     nflverse: { ok: true, provenance, rows } | { ok: false, error } }
+- *
+- * A scoreboard or summary fetch failure throws (the caller must not load a
+- * partial week); an nflverse failure is captured in the bundle instead,
+- * because the load treats the fallback as additive — its absence becomes a
+- * quarantine row, never a failed import.
+- */
+-export async function collectWeekBundle({ season, week, provider = PROVIDER }) {
+-  const sb = await fetchScoreboard(week);
+-  const summaries = {};
+-  for (const ev of sb.data.events || []) {
+-    const eventId = String(ev.id);
+-    summaries[eventId] = await fetchSummary(eventId);
+-  }
+-  let nflverse;
+-  try {
+-    const nv = await fetchNflverseTeamWeek(season, week);
+-    nflverse = { ok: true, provenance: nv.provenance, rows: nv.rows };
+-  } catch (err) {
+-    nflverse = { ok: false, error: err.message };
+-  }
+-  return { version: 1, provider, season, week, scoreboard: sb, summaries, nflverse };
+-}
++// Re-exported for compatibility: the fetch half lives in collect-week.mjs,
++// which stays free of the database driver so the home fetcher needs no
++// installed dependencies at all.
++export { collectWeekBundle };
+ 
+ function bundleSummary(bundle, eventId) {
+   const sum = bundle.summaries?.[eventId];

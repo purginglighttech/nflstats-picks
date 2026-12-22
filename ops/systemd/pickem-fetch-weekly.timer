@@ -1,0 +1,10 @@
+[Unit]
+Description=Tuesdays: weekly NFL pick'em import
+
+[Timer]
+OnCalendar=Tue *-*-* 06:07:00
+Persistent=true
+Unit=pickem-fetch-weekly.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,548 @@
+diff --git a/apps/web/src/app/api/v1/ingest/route.ts b/apps/web/src/app/api/v1/ingest/route.ts
+new file mode 100644
+index 0000000..0258195
+--- /dev/null
++++ b/apps/web/src/app/api/v1/ingest/route.ts
+@@ -0,0 +1,137 @@
++/**
++ * POST /api/v1/ingest — load one week's provider bundle into the database.
++ *
++ * Machine-to-machine operator door, deliberately NOT part of the session
++ * API: ESPN 403s this app's datacenter egress IPs, so the weekly fetch
++ * runs at home (db/fetch-week.mjs) and posts the collected bundle here.
++ * The load itself is the same code the operator CLI runs — this route
++ * hands the bundle to db/ingest-bundle.mjs as a child process and relays
++ * its result. Loading is idempotent: re-posting a week overwrites cleanly.
++ *
++ * Auth: the `x-ingest-secret` header must match the INGEST_SECRET env var
++ * (a Fly secret in production). Fail-closed: no secret configured, no door.
++ *
++ * Body: one bundle JSON (see collectWeekBundle in db/ingest/run-week.mjs),
++ * optionally gzip-compressed (content-encoding: gzip).
++ * Responses are `{ ok: true, ...result }` or `{ ok: false, error }`.
++ */
++import { spawn } from "node:child_process";
++import { existsSync } from "node:fs";
++import path from "node:path";
++import { gunzipSync } from "node:zlib";
++import { timingSafeEqual } from "node:crypto";
++import { NextRequest, NextResponse } from "next/server";
++
++export const runtime = "nodejs";
++export const dynamic = "force-dynamic";
++
++const MAX_BODY_BYTES = 64 * 1024 * 1024;
++const LOADER_TIMEOUT_MS = 120_000;
++
++function fail(status: number, error: string) {
++  return NextResponse.json({ ok: false, error }, { status });
++}
++
++function secretMatches(provided: string | null): boolean {
++  const expected = process.env.INGEST_SECRET;
++  if (!expected || !provided) return false;
++  const a = Buffer.from(provided, "utf8");
++  const b = Buffer.from(expected, "utf8");
++  return a.length === b.length && timingSafeEqual(a, b);
++}
++
++/** The loader CLI ships in the image's /app/db (and sits at the repo root
++ * in dev); find it wherever this server was started from. */
++function loaderPath(): string | null {
++  const candidates = [
++    path.join(process.cwd(), "db", "ingest-bundle.mjs"),
++    path.join(process.cwd(), "..", "..", "db", "ingest-bundle.mjs"),
++  ];
++  return candidates.find((p) => existsSync(p)) ?? null;
++}
++
++interface LoaderResult {
++  ok: boolean;
++  error?: string;
++  [key: string]: unknown;
++}
++
++function runLoader(script: string, bundleJson: string): Promise<LoaderResult> {
++  return new Promise((resolve) => {
++    const child = spawn(process.execPath, [script], {
++      env: process.env,
++      stdio: ["pipe", "pipe", "pipe"],
++    });
++    let stdout = "";
++    let stderr = "";
++    const timer = setTimeout(() => {
++      child.kill("SIGKILL");
++      resolve({ ok: false, error: `ingest loader timed out after ${LOADER_TIMEOUT_MS}ms` });
++    }, LOADER_TIMEOUT_MS);
++    child.stdout.on("data", (d) => (stdout += d));
++    child.stderr.on("data", (d) => (stderr += d));
++    child.on("error", (err) => {
++      clearTimeout(timer);
++      resolve({ ok: false, error: `could not start ingest loader: ${err.message}` });
++    });
++    child.on("close", (code) => {
++      clearTimeout(timer);
++      const lines = stdout.trim().split("\n").filter(Boolean);
++      for (let i = lines.length - 1; i >= 0; i--) {
++        try {
++          resolve(JSON.parse(lines[i]) as LoaderResult);
++          return;
++        } catch {
++          /* keep looking for the result line */
++        }
++      }
++      const tail = stderr.trim().split("\n").slice(-3).join(" ");
++      resolve({
++        ok: false,
++        error: `ingest loader exited ${code} without a result${tail ? `: ${tail}` : ""}`,
++      });
++    });
++    child.stdin.end(bundleJson);
++  });
++}
++
++export async function POST(req: NextRequest) {
++  if (!process.env.INGEST_SECRET) {
++    return fail(500, "INGEST_SECRET is not configured on the server");
++  }
++  if (!secretMatches(req.headers.get("x-ingest-secret"))) {
++    return fail(401, "unauthorized");
++  }
++
++  const raw = Buffer.from(await req.arrayBuffer());
++  if (raw.length === 0) return fail(400, "empty body");
++  if (raw.length > MAX_BODY_BYTES) return fail(413, "bundle too large");
++
++  let bundle: unknown;
++  try {
++    const bytes =
++      req.headers.get("content-encoding") === "gzip" ? gunzipSync(raw) : raw;
++    bundle = JSON.parse(bytes.toString("utf8"));
++  } catch {
++    return fail(400, "body is not valid bundle JSON");
++  }
++
++  const b = bundle as { season?: unknown; week?: unknown; scoreboard?: unknown };
++  if (
++    !Number.isInteger(b?.season) ||
++    !Number.isInteger(b?.week) ||
++    typeof b?.scoreboard !== "object" ||
++    b?.scoreboard === null
++  ) {
++    return fail(400, "bundle must carry season, week and a scoreboard payload");
++  }
++
++  const script = loaderPath();
++  if (!script) return fail(500, "ingest loader not found on the server");
++
++  const result = await runLoader(script, JSON.stringify(bundle));
++  if (!result.ok) {
++    return fail(500, result.error ?? "ingest load failed");
++  }
++  return NextResponse.json(result);
++}
+diff --git a/db/fetch-week.mjs b/db/fetch-week.mjs
+new file mode 100644
+index 0000000..c7aa63e
+--- /dev/null
++++ b/db/fetch-week.mjs
+@@ -0,0 +1,42 @@
++// db/fetch-week.mjs
++// Home-side one-week fetch (operator CLI): pull one week's provider data
++// from here — where ESPN answers — and post it to the app's ingest
++// endpoint, which loads it into the database.
++//
++// Usage:  INGEST_SECRET=... node db/fetch-week.mjs --season 2026 --week 13
++// Env:    INGEST_SECRET (required), PICKEM_INGEST_URL (optional)
++//
++// Replaces the fetch role of db/ingest-week.mjs for production: that script
++// fetches AND loads in one process, which only works where the providers
++// answer AND the database is reachable. The load is idempotent, so running
++// this twice for a week is safe.
++
++import { collectWeekBundle } from './ingest/run-week.mjs';
++import { ingestBaseUrl, ingestSecret, postBundle } from './ingest/post-bundle.mjs';
++
++function arg(name) {
++  const i = process.argv.indexOf(`--${name}`);
++  return i >= 0 ? process.argv[i + 1] : undefined;
++}
++
++const season = Number(arg('season'));
++const week = Number(arg('week'));
++if (!Number.isInteger(season) || !Number.isInteger(week) || week < 1) {
++  console.error('usage: node db/fetch-week.mjs --season <YYYY> --week <N>');
++  process.exit(2);
++}
++
++try {
++  const baseUrl = ingestBaseUrl(arg('base'));
++  console.log(`fetch-week: collecting season ${season} week ${week} from providers…`);
++  const bundle = await collectWeekBundle({ season, week });
++  const result = await postBundle(bundle, { baseUrl, secret: ingestSecret() });
++  console.log(
++    `fetch-week: season ${season} week ${week} OK — ` +
++      `${result.gamesImported} games, ${result.recordsProcessed} records, ` +
++      `${result.quarantined} quarantined, digest ${String(result.digest).slice(0, 12)}…`,
++  );
++} catch (err) {
++  console.error(`fetch-week: season ${season} week ${week} FAILED:`, err?.message ?? err);
++  process.exit(1);
++}
+diff --git a/db/fetch-weekly.mjs b/db/fetch-weekly.mjs
+new file mode 100644
+index 0000000..2139e7e
+--- /dev/null
++++ b/db/fetch-weekly.mjs
+@@ -0,0 +1,53 @@
++// db/fetch-weekly.mjs
++// Home-side weekly import (operator CLI, designed for a home timer/cron).
++// The home replacement for db/ingest-weekly.mjs + the GitHub Actions
++// workflow: same two weeks, same order, but the fetch runs here — where
++// ESPN answers — and each week's bundle is posted to the app's ingest
++// endpoint for loading.
++//
++//   1. The current week (per the site's own weeks API): pulls finals; the
++//      endpoint's load grades them and refreshes standings.
++//   2. The next week (current + 1): pulls the upcoming schedule so the
++//      ballot is ready before picks open.
++//
++// Usage:  INGEST_SECRET=... node db/fetch-weekly.mjs
++// Env:    INGEST_SECRET (required), PICKEM_INGEST_URL (optional)
++//
++// Idempotent end to end: re-running is safe. A missing next week
++// (offseason) logs a warning and continues, mirroring ingest-weekly.
++
++import { collectWeekBundle } from './ingest/run-week.mjs';
++import {
++  fetchCurrentWeek,
++  ingestBaseUrl,
++  ingestSecret,
++  postBundle,
++} from './ingest/post-bundle.mjs';
++
++async function main() {
++  const baseUrl = ingestBaseUrl();
++  const secret = ingestSecret();
++  const { season, week: currentWeek } = await fetchCurrentWeek(baseUrl);
++  console.log(`fetch-weekly: season ${season}, current week ${currentWeek} (per ${baseUrl})`);
++
++  for (const week of [currentWeek, currentWeek + 1]) {
++    console.log(`fetch-weekly: collecting season ${season} week ${week}…`);
++    try {
++      const bundle = await collectWeekBundle({ season, week });
++      const result = await postBundle(bundle, { baseUrl, secret });
++      console.log(
++        `fetch-weekly: week ${week} OK — ${result.gamesImported} games, ` +
++          `${result.recordsProcessed} records, ${result.quarantined} quarantined, ` +
++          `digest ${String(result.digest).slice(0, 12)}…`,
++      );
++    } catch (err) {
++      console.warn(`fetch-weekly: week ${week} failed: ${err.message}`);
++    }
++  }
++  console.log('fetch-weekly: done');
++}
++
++main().catch((err) => {
++  console.error(`fetch-weekly: FAILED: ${err.message}`);
++  process.exit(1);
++});
+diff --git a/db/ingest-bundle.mjs b/db/ingest-bundle.mjs
+new file mode 100644
+index 0000000..b929476
+--- /dev/null
++++ b/db/ingest-bundle.mjs
+@@ -0,0 +1,73 @@
++// db/ingest-bundle.mjs
++// Load one week's ingest bundle into the database (operator CLI; also the
++// child process the web app's ingest endpoint spawns).
++//
++// Usage:
++//   DATABASE_URL=... node db/ingest-bundle.mjs --file bundle.json
++//   cat bundle.json | DATABASE_URL=... node db/ingest-bundle.mjs
++//
++// A bundle is what db/fetch-week.mjs collects from the providers at home
++// (see collectWeekBundle in db/ingest/run-week.mjs): the fetch half of the
++// import runs where the providers answer, this load half runs where the
++// database is. Loading is the same code path as db/ingest-week.mjs —
++// idempotent, so re-loading a week is always safe.
++//
++// Output: exactly one JSON line on stdout —
++//   { ok: true, season, week, gamesImported, recordsProcessed, quarantined, digest }
++//   { ok: false, error }
++// Progress and warnings go to stderr so stdout stays machine-readable.
++// Exit code 0 on success, 1 on failure.
++
++import { readFile } from 'node:fs/promises';
++import { loadWeekBundle } from './ingest/run-week.mjs';
++
++function arg(name) {
++  const i = process.argv.indexOf(`--${name}`);
++  return i >= 0 ? process.argv[i + 1] : undefined;
++}
++
++async function readStdin() {
++  const chunks = [];
++  for await (const chunk of process.stdin) chunks.push(chunk);
++  return Buffer.concat(chunks).toString('utf8');
++}
++
++function report(obj, code) {
++  process.stdout.write(`${JSON.stringify(obj)}\n`);
++  process.exit(code);
++}
++
++let bundle;
++try {
++  const file = arg('file');
++  const text = file ? await readFile(file, 'utf8') : await readStdin();
++  bundle = JSON.parse(text);
++} catch (err) {
++  report({ ok: false, error: `could not read bundle: ${err.message}` }, 1);
++}
++
++const season = Number(bundle?.season);
++const week = Number(bundle?.week);
++if (!Number.isInteger(season) || !Number.isInteger(week) || week < 1) {
++  report({ ok: false, error: 'bundle has no valid season/week' }, 1);
++}
++
++try {
++  const result = await loadWeekBundle({ season, week, bundle });
++  const digestHex =
++    typeof result.digest === 'string' ? result.digest : result.digest?.digest;
++  report(
++    {
++      ok: true,
++      season,
++      week,
++      gamesImported: result.gamesImported,
++      recordsProcessed: result.recordsProcessed,
++      quarantined: result.quarantined,
++      digest: digestHex ?? null,
++    },
++    0,
++  );
++} catch (err) {
++  report({ ok: false, error: err?.message ?? String(err) }, 1);
++}
+diff --git a/db/ingest/post-bundle.mjs b/db/ingest/post-bundle.mjs
+new file mode 100644
+index 0000000..37c97b7
+--- /dev/null
++++ b/db/ingest/post-bundle.mjs
+@@ -0,0 +1,75 @@
++// db/ingest/post-bundle.mjs
++// Home-side delivery for ingest bundles: POST a collected week bundle to
++// the web app's ingest endpoint (see apps/web/src/app/api/v1/ingest).
++//
++// Why home: ESPN 403s datacenter egress IPs (Fly machines, GitHub runners)
++// and answers residential ones. The fetch therefore happens here and only
++// the data travels — gzipped JSON, authenticated by a shared secret.
++//
++// Env:
++//   INGEST_SECRET     (required) shared secret the endpoint checks.
++//   PICKEM_INGEST_URL (optional) app base URL; default production.
++
++import { gzipSync } from 'node:zlib';
++
++export const DEFAULT_BASE_URL = 'https://nflstats-picks.fly.dev';
++
++export function ingestBaseUrl(explicit) {
++  return (explicit || process.env.PICKEM_INGEST_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
++}
++
++export function ingestSecret() {
++  const secret = process.env.INGEST_SECRET;
++  if (!secret) throw new Error('INGEST_SECRET is not set');
++  return secret;
++}
++
++/** POST one bundle to the ingest endpoint; returns the endpoint's result. */
++export async function postBundle(bundle, { baseUrl, secret }) {
++  const url = `${baseUrl}/api/v1/ingest`;
++  const body = gzipSync(Buffer.from(JSON.stringify(bundle), 'utf8'), { level: 9 });
++  let res;
++  try {
++    res = await fetch(url, {
++      method: 'POST',
++      headers: {
++        'content-type': 'application/json',
++        'content-encoding': 'gzip',
++        'x-ingest-secret': secret,
++      },
++      body,
++      signal: AbortSignal.timeout(180_000),
++    });
++  } catch (err) {
++    throw new Error(`POST ${url} failed (network): ${err.message}`);
++  }
++  const text = await res.text();
++  let parsed = null;
++  try {
++    parsed = JSON.parse(text);
++  } catch {
++    /* fall through to the status-based error */
++  }
++  if (!res.ok || !parsed?.ok) {
++    throw new Error(
++      `ingest endpoint rejected season ${bundle.season} week ${bundle.week}: ` +
++        `HTTP ${res.status}${parsed?.error ? ` — ${parsed.error}` : ''}`,
++    );
++  }
++  return parsed;
++}
++
++/** The site's current season/week, from the public weeks API. */
++export async function fetchCurrentWeek(baseUrl) {
++  const res = await fetch(`${baseUrl}/api/v1/weeks/current`, {
++    signal: AbortSignal.timeout(30_000),
++  });
++  if (!res.ok) throw new Error(`GET /api/v1/weeks/current failed: HTTP ${res.status}`);
++  const body = await res.json();
++  const season = Number(body?.week?.season);
++  const week = Number(body?.week?.week_number);
++  if (!Number.isInteger(season) || !Number.isInteger(week)) {
++    throw new Error('weeks/current returned no season/week');
++  }
++  return { season, week };
++}
+diff --git a/db/ingest/run-week.mjs b/db/ingest/run-week.mjs
+index b188bb2..eddb58b 100644
+--- a/db/ingest/run-week.mjs
++++ b/db/ingest/run-week.mjs
+@@ -3,6 +3,15 @@
+ // then the nflverse special-teams fallback fill, then the current-week
+ // pointer. Used by the worker's `ingest_week` handler and by tests.
+ //
++// Fetch/load split (2026-12-02): ESPN 403s Fly's egress IPs, so the fetch
++// half moved home. collectWeekBundle() performs every provider fetch and
++// returns a self-contained bundle; loadWeekBundle() performs every database
++// write from a bundle. runWeek() is the two composed (collect locally, then
++// load) and behaves exactly as the pre-split import did. The home fetcher
++// (db/fetch-week.mjs) collects a bundle and posts it to the app's ingest
++// endpoint, which loads it through this same loadWeekBundle — one load
++// implementation, exercised identically from the CLI and the endpoint.
++//
+ // Transaction discipline:
+ //   - one sync_runs row per run (outside transactions);
+ //   - each game's scoreboard+summary import in its own transaction so a bad
+@@ -93,12 +102,73 @@ export async function archivePayload(provider, resourceType, objectId, payload)
+   }
+ }
+ 
++/**
++ * Fetch half of the import: pull every provider payload for one week and
++ * return them as a self-contained bundle —
++ *   { version, provider, season, week,
++ *     scoreboard: <espn envelope>,
++ *     summaries: { <eventId>: <espn envelope>, ... },
++ *     nflverse: { ok: true, provenance, rows } | { ok: false, error } }
++ *
++ * A scoreboard or summary fetch failure throws (the caller must not load a
++ * partial week); an nflverse failure is captured in the bundle instead,
++ * because the load treats the fallback as additive — its absence becomes a
++ * quarantine row, never a failed import.
++ */
++export async function collectWeekBundle({ season, week, provider = PROVIDER }) {
++  const sb = await fetchScoreboard(week);
++  const summaries = {};
++  for (const ev of sb.data.events || []) {
++    const eventId = String(ev.id);
++    summaries[eventId] = await fetchSummary(eventId);
++  }
++  let nflverse;
++  try {
++    const nv = await fetchNflverseTeamWeek(season, week);
++    nflverse = { ok: true, provenance: nv.provenance, rows: nv.rows };
++  } catch (err) {
++    nflverse = { ok: false, error: err.message };
++  }
++  return { version: 1, provider, season, week, scoreboard: sb, summaries, nflverse };
++}
++
++function bundleSummary(bundle, eventId) {
++  const sum = bundle.summaries?.[eventId];
++  if (!sum) {
++    throw new Error(`ingest bundle is missing the summary for event ${eventId}`);
++  }
++  return sum;
++}
++
+ /**
+  * Import one regular-season week. Options:
+  *   { season, week, provider='espn' }
+  * Returns { digest, recordsProcessed, quarantined, gamesImported }.
+  */
+ export async function runWeek({ season, week, provider = PROVIDER }) {
++  return loadWeekBundle({ season, week, provider, bundle: null });
++}
++
++/**
++ * Load half of the import: every database write for one week.
++ * With `bundle: null` the payloads are fetched inline (the pre-split
++ * behavior, used by the CLI and the worker); with a bundle from
++ * collectWeekBundle() no provider fetch happens here at all — this is the
++ * path the ingest endpoint runs. Either way the writes, the transaction
++ * boundaries, the quarantine rules and the post-import grading are the
++ * same code.
++ */
++export async function loadWeekBundle({ season, week, provider = PROVIDER, bundle }) {
++  if (bundle) {
++    if (Number(bundle.season) !== Number(season) || Number(bundle.week) !== Number(week)) {
++      throw new Error(
++        `ingest bundle is for season ${bundle.season} week ${bundle.week}, not season ${season} week ${week}`
++      );
++    }
++    if (!bundle.scoreboard?.data) {
++      throw new Error('ingest bundle has no scoreboard payload');
++    }
++  }
+   const pool = new pg.Pool({ connectionString: databaseUrl() });
+   const client = await pool.connect();
+   let syncRunId = null;
+@@ -111,7 +181,7 @@ export async function runWeek({ season, week, provider = PROVIDER }) {
+     const { weekId } = await ensureSeasonWeek(client, season, week);
+ 
+     // --- Scoreboard: the week's games -----------------------------------
+-    const sb = await fetchScoreboard(week);
++    const sb = bundle ? bundle.scoreboard : await fetchScoreboard(week);
+     const sbRawRef = await archivePayload(provider, 'scoreboard', `week-${week}`, sb);
+     const sbStore = await storePayload(client, {
+       provider,
+@@ -166,7 +236,7 @@ export async function runWeek({ season, week, provider = PROVIDER }) {
+ 
+         // Per-game summary (box score, leaders, injuries).
+         const eventId = g.provider_game_id.split(':')[1];
+-        const sum = await fetchSummary(eventId);
++        const sum = bundle ? bundleSummary(bundle, eventId) : await fetchSummary(eventId);
+         const sumRawRef = await archivePayload(provider, 'summary', eventId, sum);
+         const sumStore = await storePayload(tx, {
+           provider,
+@@ -209,7 +279,15 @@ export async function runWeek({ season, week, provider = PROVIDER }) {
+ 
+     // --- nflverse fallback: team-level special-teams aggregates -----------
+     try {
+-      const nv = await fetchNflverseTeamWeek(season, week);
++      let nv;
++      if (bundle) {
++        if (!bundle.nflverse || bundle.nflverse.ok !== true) {
++          throw new Error(bundle.nflverse?.error || 'nflverse payload missing from bundle');
++        }
++        nv = bundle.nflverse;
++      } else {
++        nv = await fetchNflverseTeamWeek(season, week);
++      }
+       const byTeamGame = new Map();
+       for (const g of events) {
+         byTeamGame.set(g.home.abbr, gameIdByRef.get(g.provider_game_id));
+@@ -309,7 +387,7 @@ export async function runWeek({ season, week, provider = PROVIDER }) {
+       grading = await gradeWeek({ season, week });
+     } catch (err) {
+       console.warn(
+-        `runWeek: post-import grading failed for season ${season} week ${week}: ${err.message}`
++        `loadWeekBundle: post-import grading failed for season ${season} week ${week}: ${err.message}`
+       );
+     }
+ 
