@@ -26,7 +26,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
-const LOADER_TIMEOUT_MS = 120_000;
+const LOADER_TIMEOUT_MS = 300_000;
 
 function fail(status: number, error: string) {
   return NextResponse.json({ ok: false, error }, { status });

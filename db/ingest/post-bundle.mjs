@@ -38,7 +38,7 @@ export async function postBundle(bundle, { baseUrl, secret }) {
         'x-ingest-secret': secret,
       },
       body,
-      signal: AbortSignal.timeout(180_000),
+      signal: AbortSignal.timeout(330_000),
     });
   } catch (err) {
     throw new Error(`POST ${url} failed (network): ${err.message}`);
